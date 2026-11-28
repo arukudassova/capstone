@@ -25,7 +25,7 @@ var palette = [
 function showLandCover(year) {
   var images = ee.ImageCollection('GOOGLE/DYNAMICWORLD/V1')
     .filterBounds(area)
-    .filterDate(year + '-06-01', year + '-09-01');
+    .filterDate(year + '-05-20', year + '-07-20');
 
   print(year + ' image count:', images.size());
 
