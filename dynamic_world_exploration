@@ -1,0 +1,44 @@
+// Northern Katpar — Dynamic World exploration
+
+// Approximate site center
+var center = ee.Geometry.Point([72.98, 48.73]);
+
+// Exploratory area: 3 km around the site center
+var area = center.buffer(3000);
+
+Map.centerObject(center, 13);
+Map.addLayer(area, {color: 'white'}, 'Exploration area');
+
+// Dynamic World land-cover classes
+var palette = [
+  '419bdf', // Water
+  '397d49', // Trees
+  '88b053', // Grass
+  '7a87c6', // Flooded vegetation
+  'e49635', // Crops
+  'dfc35a', // Shrub and scrub
+  'c4281b', // Built
+  'a59b8f', // Bare
+  'b39fe1'  // Snow and ice
+];
+
+function showLandCover(year) {
+  var images = ee.ImageCollection('GOOGLE/DYNAMICWORLD/V1')
+    .filterBounds(area)
+    .filterDate(year + '-06-01', year + '-09-01');
+
+  print(year + ' image count:', images.size());
+
+  // Most frequently predicted class during summer
+  var landCover = images.select('label').mode().clip(area);
+
+  Map.addLayer(
+    landCover,
+    {min: 0, max: 8, palette: palette},
+    'Dynamic World ' + year,
+    year === 2025
+  );
+}
+
+showLandCover(2016);
+showLandCover(2025);
