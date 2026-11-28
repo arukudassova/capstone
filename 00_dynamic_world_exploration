@@ -1,12 +1,12 @@
 // Northern Katpar — Dynamic World exploration
 
-// Approximate site center
-var center = ee.Geometry.Point([72.98, 48.73]);
+// Northern Katpar tungsten deposit center (Shet District, Karaganda Region)
+var center = ee.Geometry.Point([73.795, 48.786]);
 
-// Exploratory area: 3 km around the site center
-var area = center.buffer(3000);
+// Study area: 10 km buffer bounding box matching 01_basic_rf_raw_bands
+var area = center.buffer(10000).bounds();
 
-Map.centerObject(center, 13);
+Map.centerObject(center, 12);
 Map.addLayer(area, {color: 'white'}, 'Exploration area');
 
 // Dynamic World land-cover classes
