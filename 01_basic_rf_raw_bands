@@ -10,11 +10,11 @@ Map.addLayer(aoi, {color: 'yellow'}, 'Northern Katpar AOI');
 // 1. Load Sentinel-2 SR & Cloud Score+ for peak greenness (2024 reference year)
 var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
   .filterBounds(aoi)
-  .filterDate('2024-05-15', '2024-07-15');
+  .filterDate('2024-05-20', '2024-07-20');
 
 var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED')
   .filterBounds(aoi)
-  .filterDate('2024-05-15', '2024-07-15');
+  .filterDate('2024-05-20', '2024-07-20');
 
 var composite = s2.linkCollection(csPlus, ['cs_cdf'])
   .map(function(img) {
