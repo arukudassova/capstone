@@ -595,41 +595,63 @@ var waterSamples = waterMask.stratifiedSample({
   geometries: true
 }).map(function(f) { return f.set('landcover', 0); });
 
-// --- 1. MERGE TRAINING SAMPLES ---
-// Ensure landcover properties are: steppe=1, shrubs=2, baresoil=3, roads=4
-var gcps = steppe.merge(shrubs).merge(baresoil).merge(roads);
+// --- 1. MERGE & ENSURE EVERY FEATURE IS A SINGLE POINT ---
+var rawGcps = steppe.merge(shrubs).merge(baresoil).merge(roads);
 
-// --- 2. SAMPLE SPECTRAL BANDS AT ALL GCPs ---
+// Attach geometry type as a regular property to inspect it
+var withType = rawGcps.map(function(f) {
+  return f.set('geom_type', f.geometry().type());
+});
+print('Geometry types in gcps:', withType.aggregate_histogram('geom_type'));
+
+// Convert any residual polygon to its centroid, while keeping all single Points intact
+var gcps = rawGcps.map(function(f) {
+  var geomType = f.geometry().type();
+  return ee.Algorithms.If(
+    geomType.compareTo('Point').eq(0),
+    f,
+    f.centroid(1)
+  );
+});
+gcps = ee.FeatureCollection(gcps);
+
+print('Total independent GCPs:', gcps.size());
+
+// --- 2. SPLIT 70% TRAIN / 30% VALIDATION AT THE PIN LEVEL ---
+var withRandom = gcps.randomColumn('random', 42);
+var trainPoints = withRandom.filter(ee.Filter.lt('random', 0.7));
+var valPoints = withRandom.filter(ee.Filter.gte('random', 0.7));
+
+// --- 3. SAMPLE SPECTRAL BANDS ---
 var bands = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B11', 'B12'];
 
-var sampledData = composite.select(bands).sampleRegions({
-  collection: gcps,
+var trainingPartition = composite.select(bands).sampleRegions({
+  collection: trainPoints,
   properties: ['landcover'],
   scale: 10,
   tileScale: 16
 });
 
-// --- 3. ADD RANDOM COLUMN & SPLIT 70% TRAIN / 30% VALIDATION ---
-// Seed (42) makes your thesis results 100% reproducible
-var withRandom = sampledData.randomColumn('random', 42);
+var validationPartition = composite.select(bands).sampleRegions({
+  collection: valPoints,
+  properties: ['landcover'],
+  scale: 10,
+  tileScale: 16
+});
 
-var trainingPartition = withRandom.filter(ee.Filter.lt('random', 0.7));
-var validationPartition = withRandom.filter(ee.Filter.gte('random', 0.7));
+print('Training samples count:', trainingPartition.size());   // Should be ~60
+print('Validation samples count:', validationPartition.size()); // Should be ~25-30
 
-print('Training samples count:', trainingPartition.size());
-print('Validation samples count:', validationPartition.size());
-
-// --- 4. TRAIN RANDOM FOREST ON 70% SPLIT ---
+// --- 4. TRAIN RANDOM FOREST ---
 var classifier = ee.Classifier.smileRandomForest(100).train({
   features: trainingPartition,
   classProperty: 'landcover',
   inputProperties: bands
 });
 
-// --- 5. CLASSIFY VALIDATION SET & COMPUTE ACCURACY METRICS ---
+// --- 5. ACCURACY ASSESSMENT ---
 var validated = validationPartition.classify(classifier);
 
-// order: [1, 2, 3, 4] ensures clean 4x4 matrix indexing
 var errorMatrix = validated.errorMatrix({
   actual: 'landcover',
   predicted: 'classification',
