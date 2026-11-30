@@ -554,44 +554,23 @@ var baresoil = /* color: #f3debf */ee.FeatureCollection(
               "system:index": "25"
             })]);
 /***** End of imports. If edited, may not auto-convert in the playground. *****/
-// 01. Basic Supervised Classification (Raw Optical Bands Only)
+// 04. 10-Year Environmental Baseline & Change Detection (2016–2026)
 // Study Area: Northern Katpar Tungsten Deposit, Shet District, Karaganda Region
 
 var center = ee.Geometry.Point([73.795, 48.786]);
-var aoi = center.buffer(10000).bounds(); // ~10 km buffer around deposit
+var aoi = center.buffer(10000).bounds(); // ~10 km buffer (~400 km² study area)
 
 Map.centerObject(center, 12);
 Map.addLayer(aoi, {color: 'yellow'}, 'Northern Katpar AOI');
 
-// 1. Load Sentinel-2 SR & Cloud Score+ for peak greenness (2024 reference year)
-var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
-  .filterBounds(aoi)
-  .filterDate('2024-05-20', '2024-07-20');
+// --- 1. STATIC TOPOGRAPHY & FEATURE ENGINEERING FUNCTION ---
+var srtm = ee.Image('USGS/SRTMGL1_003').clip(aoi);
+var elevation = srtm.select('elevation').toFloat().rename('elevation');
+var slope = ee.Terrain.slope(srtm).toFloat().rename('slope');
 
-var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED')
-  .filterBounds(aoi)
-  .filterDate('2024-05-20', '2024-07-20');
-
-var composite = s2.linkCollection(csPlus, ['cs_cdf'])
-  .map(function(img) {
-    return img.updateMask(img.select('cs_cdf').gte(0.60));
-  })
-  .median()
-  .clip(aoi);
-
-// Display True Color and False Color (SWIR-NIR-Red) to distinguish bare soil/salt flats from steppe
-Map.addLayer(composite, {bands: ['B4', 'B3', 'B2'], min: 0, max: 3000}, 'True Color (2024)');
-Map.addLayer(composite, {bands: ['B11', 'B8', 'B4'], min: 0, max: 4000}, 'False Color SWIR (2024)', false);
-
-// --- 1. FEATURE ENGINEERING: SPECTRAL INDICES + TOPOGRAPHY ---
 function addFeatures(image) {
-  // Normalized Difference Vegetation Index
   var ndvi = image.normalizedDifference(['B8', 'B4']).rename('NDVI');
-  
-  // Normalized Difference Water Index
   var ndwi = image.normalizedDifference(['B3', 'B8']).rename('NDWI');
-  
-  // Bare Soil Index (isolates exposed mineral soil & alluvial channels)
   var bsi = image.expression(
     '((B11 + B4) - (B8 + B2)) / ((B11 + B4) + (B8 + B2))', {
       'B11': image.select('B11'),
@@ -599,107 +578,139 @@ function addFeatures(image) {
       'B8':  image.select('B8'),
       'B2':  image.select('B2')
     }).rename('BSI');
-    
-  // Normalized Difference Built-up Index (highlights compacted gravel/roadbeds)
   var ndbi = image.normalizedDifference(['B11', 'B8']).rename('NDBI');
   
-  return image.addBands([ndvi, ndwi, bsi, ndbi]);
+  return image.addBands([ndvi, ndwi, bsi, ndbi, elevation, slope]);
 }
 
-// Add spectral indices to the 2024 median composite
-var compositeWithIndices = addFeatures(composite);
-
-// Add SRTM Elevation & Slope (cast to float so all bands match)
-var srtm = ee.Image('USGS/SRTMGL1_003').clip(aoi);
-var elevation = srtm.select('elevation').toFloat().rename('elevation');
-var slope = ee.Terrain.slope(srtm).toFloat().rename('slope');
-
-var featureStack = compositeWithIndices.addBands([elevation, slope]);
-
-// Define all 16 predictor bands (10 raw + 4 indices + 2 terrain)
 var allFeatures = [
   'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B11', 'B12',
   'NDVI', 'NDWI', 'BSI', 'NDBI',
   'elevation', 'slope'
 ];
 
-// --- 2. MERGE & ENSURE EVERY FEATURE IS A SINGLE POINT ---
+// --- 2. BUILD ANNUAL PEAK-GREENNESS COMPOSITE (MAY 20 – JULY 20) ---
+function getAnnualComposite(year) {
+  year = ee.Number(year);
+  var start = ee.Date.fromYMD(year, 5, 20);
+  var end = ee.Date.fromYMD(year, 7, 20);
+  
+  // Use S2 SR Harmonized where available (2017+), fallback to TOA Harmonized (2016)
+  var srCol = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+    .filterBounds(aoi)
+    .filterDate(start, end);
+    
+  var col = ee.ImageCollection(ee.Algorithms.If(
+    srCol.size().gt(0),
+    srCol,
+    ee.ImageCollection('COPERNICUS/S2_HARMONIZED').filterBounds(aoi).filterDate(start, end)
+  ));
+  
+  var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED')
+    .filterBounds(aoi)
+    .filterDate(start, end);
+    
+  var medianImg = col.linkCollection(csPlus, ['cs_cdf'])
+    .map(function(img) {
+      return img.updateMask(img.select('cs_cdf').gte(0.60));
+    })
+    .median()
+    .clip(aoi);
+    
+  return addFeatures(medianImg).select(allFeatures).set('year', year);
+}
+
+// --- 3. TRAIN CLASSIFIER ON 2024 REFERENCE COMPOSITE & 88 GCPS ---
+var ref2024 = getAnnualComposite(2024);
+
 var rawGcps = steppe.merge(shrubs).merge(baresoil).merge(roads);
+var gcps = ee.FeatureCollection(rawGcps.map(function(f) {
+  return ee.Algorithms.If(f.geometry().type().compareTo('Point').eq(0), f, f.centroid(1));
+}));
 
-var gcps = rawGcps.map(function(f) {
-  var geomType = f.geometry().type();
-  return ee.Algorithms.If(
-    geomType.compareTo('Point').eq(0),
-    f,
-    f.centroid(1)
-  );
-});
-gcps = ee.FeatureCollection(gcps);
-
-// --- 3. IDENTICAL 70/30 PIN-LEVEL SPLIT (SEED = 42 FOR FAIR COMPARISON) ---
-var withRandom = gcps.randomColumn('random', 42);
-var trainPoints = withRandom.filter(ee.Filter.lt('random', 0.7));
-var valPoints = withRandom.filter(ee.Filter.gte('random', 0.7));
-
-var trainingPartition = featureStack.select(allFeatures).sampleRegions({
-  collection: trainPoints,
+var trainingSamples = ref2024.sampleRegions({
+  collection: gcps,
   properties: ['landcover'],
   scale: 10,
   tileScale: 16
 });
 
-var validationPartition = featureStack.select(allFeatures).sampleRegions({
-  collection: valPoints,
-  properties: ['landcover'],
-  scale: 10,
-  tileScale: 16
-});
-
-// --- 4. TRAIN ENGINEERED RANDOM FOREST MODEL ---
 var classifier = ee.Classifier.smileRandomForest(100).train({
-  features: trainingPartition,
+  features: trainingSamples,
   classProperty: 'landcover',
   inputProperties: allFeatures
 });
 
-// --- 5. ACCURACY ASSESSMENT ---
-var validated = validationPartition.classify(classifier);
+// --- 4. CLASSIFY 2018–2026 (FULL SENTINEL-2A+2B COVERAGE) & CALCULATE AREA (km²) ---
+var years = ee.List.sequence(2018, 2026);
 
-var errorMatrix = validated.errorMatrix({
-  actual: 'landcover',
-  predicted: 'classification',
-  order: [1, 2, 3, 4]
+var areaTimeSeries = ee.FeatureCollection(years.map(function(y) {
+  var comp = getAnnualComposite(y);
+  var classified = comp.classify(classifier);
+  
+  // Compute pixel area in km² grouped by landcover class (1..4)
+  var areaImage = ee.Image.pixelArea().divide(1e6).addBands(classified);
+  var stats = areaImage.reduceRegion({
+    reducer: ee.Reducer.sum().group({groupField: 1, groupName: 'landcover'}),
+    geometry: aoi,
+    scale: 20,
+    maxPixels: 1e9,
+    tileScale: 8
+  });
+  
+  var groups = ee.List(stats.get('groups'));
+  var dict = ee.Dictionary(groups.iterate(function(item, acc) {
+    item = ee.Dictionary(item);
+    var cls = ee.Number(item.get('landcover')).format('%d');
+    return ee.Dictionary(acc).set(cls, item.get('sum'));
+  }, ee.Dictionary({'1': 0, '2': 0, '3': 0, '4': 0})));
+  
+  return ee.Feature(null, {
+    'year': ee.Number(y).format('%d'),
+    'Steppe_km2': dict.get('1'),
+    'Shrubs_km2': dict.get('2'),
+    'BareSoil_km2': dict.get('3'),
+    'Roads_km2': dict.get('4')
+  });
+}));
+
+print('2018–2026 Land Cover Area Table (km²):', areaTimeSeries);
+
+// Export exact km² table to Google Drive (check the Tasks tab on the right)
+Export.table.toDrive({
+  collection: areaTimeSeries,
+  description: 'Northern_Katpar_LandCover_2018_2026',
+  fileFormat: 'CSV'
 });
 
-print('=== MODEL 2: ENGINEERED FEATURES (16 BANDS) ===');
-print('Confusion Matrix (Rows=Actual, Cols=Predicted):', errorMatrix);
-print('Overall Accuracy:', errorMatrix.accuracy());
-print('Kappa Coefficient:', errorMatrix.kappa());
-print('Producers Accuracy (1=Steppe, 2=Shrubs, 3=Bare, 4=Roads):', errorMatrix.producersAccuracy());
-print('Consumers Accuracy (1=Steppe, 2=Shrubs, 3=Bare, 4=Roads):', errorMatrix.consumersAccuracy());
+// --- 5. PLOT 2018–2026 AREA TRAJECTORY CHART ---
+var areaChart = ui.Chart.feature.byFeature({
+  features: areaTimeSeries,
+  xProperty: 'year',
+  yProperties: ['Steppe_km2', 'Shrubs_km2', 'BareSoil_km2', 'Roads_km2']
+})
+.setChartType('LineChart')
+.setOptions({
+  title: 'Northern Katpar Land Cover Trajectory (2018–2026)',
+  hAxis: {title: 'Year (May 20 – July 20 Composite)'},
+  vAxis: {title: 'Area (km²)', viewWindow: {min: 0}},
+  colors: ['#a6d96a', '#1a9641', '#fdae61', '#808080'],
+  lineWidth: 3,
+  pointSize: 5
+});
+print(areaChart);
 
-// --- 6. FEATURE IMPORTANCE ANALYSIS ---
-var dict = classifier.explain();
-var variableImportance = ee.Feature(null, ee.Dictionary(dict).get('importance'));
+// --- 6. VISUALIZE KEY MILESTONES & 2018->2026 SURFACE DISTURBANCE ---
+var palette = ['#a6d96a', '#1a9641', '#fdae61', '#808080'];
 
-var chart = ui.Chart.feature.byProperty(variableImportance)
-  .setChartType('ColumnChart')
-  .setOptions({
-    title: 'Random Forest Variable Importance (Northern Katpar)',
-    legend: {position: 'none'},
-    hAxis: {title: 'Spectral / Topographic Feature'},
-    vAxis: {title: 'Importance Score (Gini)'}
-  });
-print(chart);
+var map2018 = getAnnualComposite(2018).classify(classifier);
+var map2022 = getAnnualComposite(2022).classify(classifier);
+var map2026 = getAnnualComposite(2026).classify(classifier);
 
-// --- 7. DISPLAY ENGINEERED CLASSIFICATION MAP ---
-var classifiedEngineered = featureStack.select(allFeatures).classify(classifier);
+Map.addLayer(map2018, {min: 1, max: 4, palette: palette}, '2018 Baseline Classification', false);
+Map.addLayer(map2022, {min: 1, max: 4, palette: palette}, '2022 Mid-Point Classification', false);
+Map.addLayer(map2026, {min: 1, max: 4, palette: palette}, '2026 Current Classification', true);
 
-var palette = [
-  '#a6d96a', // 1: steppe (light green)
-  '#1a9641', // 2: shrubs (dark green)
-  '#fdae61', // 3: baresoil (orange)
-  '#808080'  // 4: roads (gray)
-];
-
-Map.addLayer(classifiedEngineered, {min: 1, max: 4, palette: palette}, 'RF Engineered Classified (2024)');
+// Highlight new anthropogenic/bare disturbance: vegetated (1 or 2) in 2018 -> bare/road (3 or 4) in 2026
+var newDisturbance = map2018.lte(2).and(map2026.gte(3)).selfMask();
+Map.addLayer(newDisturbance, {palette: ['#e31a1c']}, 'New Surface Disturbance (2018 -> 2026)', true);
