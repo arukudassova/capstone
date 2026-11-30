@@ -1,0 +1,84 @@
+// 01. Basic Supervised Classification (Raw Optical Bands Only)
+// Study Area: Northern Katpar Tungsten Deposit, Shet District, Karaganda Region
+
+var center = ee.Geometry.Point([73.795, 48.786]);
+var aoi = center.buffer(10000).bounds(); // ~10 km buffer around deposit
+
+Map.centerObject(center, 12);
+Map.addLayer(aoi, {color: 'yellow'}, 'Northern Katpar AOI');
+
+// 1. Load Sentinel-2 SR & Cloud Score+ for peak greenness (2024 reference year)
+var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(aoi)
+  .filterDate('2024-05-20', '2024-07-20');
+
+var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED')
+  .filterBounds(aoi)
+  .filterDate('2024-05-20', '2024-07-20');
+
+var composite = s2.linkCollection(csPlus, ['cs_cdf'])
+  .map(function(img) {
+    return img.updateMask(img.select('cs_cdf').gte(0.60));
+  })
+  .median()
+  .clip(aoi);
+
+// Display True Color and False Color (SWIR-NIR-Red) to distinguish bare soil/salt flats from steppe
+Map.addLayer(composite, {bands: ['B4', 'B3', 'B2'], min: 0, max: 3000}, 'True Color (2024)');
+Map.addLayer(composite, {bands: ['B11', 'B8', 'B4'], min: 0, max: 4000}, 'False Color SWIR (2024)', false);
+
+// 2. Automated Water Samples from JRC Global Surface Water (Class 0)
+var jrcWater = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence').clip(aoi);
+var waterMask = jrcWater.gt(80).selfMask();
+var waterSamples = waterMask.stratifiedSample({
+  numPoints: 40,
+  classBand: 'occurrence',
+  region: aoi,
+  scale: 30,
+  geometries: true
+}).map(function(f) { return f.set('landcover', 0); });
+
+// --- INSTRUCTIONS FOR DRAWING POLYGONS IN GEE ---
+// Click '+ new layer' in the Geometry Imports panel (top-left of map) and create 4 FeatureCollections:
+//   1. steppe   -> Property: landcover = 1 (healthy green/golden grassland)
+//   2. shrubs   -> Property: landcover = 2 (dense woody/riparian bushes along gullies)
+//   3. baresoil -> Property: landcover = 3 (exploration trenches, rock outcrops, solonchak salt flats)
+//   4. roads    -> Property: landcover = 4 (unpaved dirt tracks, access roads)
+// Once drawn, uncomment lines 46-66 below and click Run!
+
+var trainingPolygons = steppe.merge(shrubs).merge(baresoil).merge(roads);
+
+var bands = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B11', 'B12'];
+
+var manualSamples = composite.select(bands).sampleRegions({
+  collection: trainingPolygons,
+  properties: ['landcover'],
+  scale: 10
+});
+
+var waterTraining = composite.select(bands).sampleRegions({
+  collection: waterSamples,
+  properties: ['landcover'],
+  scale: 10
+});
+
+var trainingData = manualSamples.merge(waterTraining);
+
+// Train basic Random Forest (100 trees) on 100% of samples (Step 1)
+var classifier = ee.Classifier.smileRandomForest(100).train({
+  features: trainingData,
+  classProperty: 'landcover',
+  inputProperties: bands
+});
+
+var classified = composite.select(bands).classify(classifier);
+
+var palette = [
+  '1f78b4', // 0: Water (Blue)
+  'b2df8a', // 1: Steppe Grass (Light Green)
+  '33a02c', // 2: Shrubs (Dark Green)
+  'd95f02', // 3: Bare Soil / Rock / Salt Flats (Orange-Brown)
+  '636363'  // 4: Roads / Tracks (Dark Gray)
+];
+
+Map.addLayer(classified, {min: 0, max: 4, palette: palette}, 'Step 1: Basic RF Classification');
