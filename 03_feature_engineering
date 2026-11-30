@@ -584,27 +584,49 @@ var composite = s2.linkCollection(csPlus, ['cs_cdf'])
 Map.addLayer(composite, {bands: ['B4', 'B3', 'B2'], min: 0, max: 3000}, 'True Color (2024)');
 Map.addLayer(composite, {bands: ['B11', 'B8', 'B4'], min: 0, max: 4000}, 'False Color SWIR (2024)', false);
 
-// 2. Automated Water Samples from JRC Global Surface Water (Class 0)
-var jrcWater = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence').clip(aoi);
-var waterMask = jrcWater.gt(80).selfMask();
-var waterSamples = waterMask.stratifiedSample({
-  numPoints: 40,
-  classBand: 'occurrence',
-  region: aoi,
-  scale: 30,
-  geometries: true
-}).map(function(f) { return f.set('landcover', 0); });
+// --- 1. FEATURE ENGINEERING: SPECTRAL INDICES + TOPOGRAPHY ---
+function addFeatures(image) {
+  // Normalized Difference Vegetation Index
+  var ndvi = image.normalizedDifference(['B8', 'B4']).rename('NDVI');
+  
+  // Normalized Difference Water Index
+  var ndwi = image.normalizedDifference(['B3', 'B8']).rename('NDWI');
+  
+  // Bare Soil Index (isolates exposed mineral soil & alluvial channels)
+  var bsi = image.expression(
+    '((B11 + B4) - (B8 + B2)) / ((B11 + B4) + (B8 + B2))', {
+      'B11': image.select('B11'),
+      'B4':  image.select('B4'),
+      'B8':  image.select('B8'),
+      'B2':  image.select('B2')
+    }).rename('BSI');
+    
+  // Normalized Difference Built-up Index (highlights compacted gravel/roadbeds)
+  var ndbi = image.normalizedDifference(['B11', 'B8']).rename('NDBI');
+  
+  return image.addBands([ndvi, ndwi, bsi, ndbi]);
+}
 
-// --- 1. MERGE & ENSURE EVERY FEATURE IS A SINGLE POINT ---
+// Add spectral indices to the 2024 median composite
+var compositeWithIndices = addFeatures(composite);
+
+// Add SRTM Elevation & Slope (cast to float so all bands match)
+var srtm = ee.Image('USGS/SRTMGL1_003').clip(aoi);
+var elevation = srtm.select('elevation').toFloat().rename('elevation');
+var slope = ee.Terrain.slope(srtm).toFloat().rename('slope');
+
+var featureStack = compositeWithIndices.addBands([elevation, slope]);
+
+// Define all 16 predictor bands (10 raw + 4 indices + 2 terrain)
+var allFeatures = [
+  'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B11', 'B12',
+  'NDVI', 'NDWI', 'BSI', 'NDBI',
+  'elevation', 'slope'
+];
+
+// --- 2. MERGE & ENSURE EVERY FEATURE IS A SINGLE POINT ---
 var rawGcps = steppe.merge(shrubs).merge(baresoil).merge(roads);
 
-// Attach geometry type as a regular property to inspect it
-var withType = rawGcps.map(function(f) {
-  return f.set('geom_type', f.geometry().type());
-});
-print('Geometry types in gcps:', withType.aggregate_histogram('geom_type'));
-
-// Convert any residual polygon to its centroid, while keeping all single Points intact
 var gcps = rawGcps.map(function(f) {
   var geomType = f.geometry().type();
   return ee.Algorithms.If(
@@ -615,38 +637,30 @@ var gcps = rawGcps.map(function(f) {
 });
 gcps = ee.FeatureCollection(gcps);
 
-print('Total independent GCPs:', gcps.size());
-
-// --- 2. SPLIT 70% TRAIN / 30% VALIDATION AT THE PIN LEVEL ---
+// --- 3. IDENTICAL 70/30 PIN-LEVEL SPLIT (SEED = 42 FOR FAIR COMPARISON) ---
 var withRandom = gcps.randomColumn('random', 42);
 var trainPoints = withRandom.filter(ee.Filter.lt('random', 0.7));
 var valPoints = withRandom.filter(ee.Filter.gte('random', 0.7));
 
-// --- 3. SAMPLE SPECTRAL BANDS ---
-var bands = ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B11', 'B12'];
-
-var trainingPartition = composite.select(bands).sampleRegions({
+var trainingPartition = featureStack.select(allFeatures).sampleRegions({
   collection: trainPoints,
   properties: ['landcover'],
   scale: 10,
   tileScale: 16
 });
 
-var validationPartition = composite.select(bands).sampleRegions({
+var validationPartition = featureStack.select(allFeatures).sampleRegions({
   collection: valPoints,
   properties: ['landcover'],
   scale: 10,
   tileScale: 16
 });
 
-print('Training samples count:', trainingPartition.size());   // Should be ~60
-print('Validation samples count:', validationPartition.size()); // Should be ~25-30
-
-// --- 4. TRAIN RANDOM FOREST ---
+// --- 4. TRAIN ENGINEERED RANDOM FOREST MODEL ---
 var classifier = ee.Classifier.smileRandomForest(100).train({
   features: trainingPartition,
   classProperty: 'landcover',
-  inputProperties: bands
+  inputProperties: allFeatures
 });
 
 // --- 5. ACCURACY ASSESSMENT ---
@@ -658,14 +672,29 @@ var errorMatrix = validated.errorMatrix({
   order: [1, 2, 3, 4]
 });
 
+print('=== MODEL 2: ENGINEERED FEATURES (16 BANDS) ===');
 print('Confusion Matrix (Rows=Actual, Cols=Predicted):', errorMatrix);
 print('Overall Accuracy:', errorMatrix.accuracy());
 print('Kappa Coefficient:', errorMatrix.kappa());
 print('Producers Accuracy (1=Steppe, 2=Shrubs, 3=Bare, 4=Roads):', errorMatrix.producersAccuracy());
 print('Consumers Accuracy (1=Steppe, 2=Shrubs, 3=Bare, 4=Roads):', errorMatrix.consumersAccuracy());
 
-// --- 6. CLASSIFY & DISPLAY THE MAP ---
-var classified = composite.select(bands).classify(classifier);
+// --- 6. FEATURE IMPORTANCE ANALYSIS ---
+var dict = classifier.explain();
+var variableImportance = ee.Feature(null, ee.Dictionary(dict).get('importance'));
+
+var chart = ui.Chart.feature.byProperty(variableImportance)
+  .setChartType('ColumnChart')
+  .setOptions({
+    title: 'Random Forest Variable Importance (Northern Katpar)',
+    legend: {position: 'none'},
+    hAxis: {title: 'Spectral / Topographic Feature'},
+    vAxis: {title: 'Importance Score (Gini)'}
+  });
+print(chart);
+
+// --- 7. DISPLAY ENGINEERED CLASSIFICATION MAP ---
+var classifiedEngineered = featureStack.select(allFeatures).classify(classifier);
 
 var palette = [
   '#a6d96a', // 1: steppe (light green)
@@ -674,4 +703,4 @@ var palette = [
   '#808080'  // 4: roads (gray)
 ];
 
-Map.addLayer(classified, {min: 1, max: 4, palette: palette}, 'RF Baseline Classified (2024)');
+Map.addLayer(classifiedEngineered, {min: 1, max: 4, palette: palette}, 'RF Engineered Classified (2024)');
