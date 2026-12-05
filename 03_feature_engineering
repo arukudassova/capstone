@@ -637,8 +637,8 @@ var gcps = rawGcps.map(function(f) {
 });
 gcps = ee.FeatureCollection(gcps);
 
-// --- 3. IDENTICAL 70/30 PIN-LEVEL SPLIT (SEED = 42 FOR FAIR COMPARISON) ---
-var withRandom = gcps.randomColumn('random', 42);
+// --- 3. IDENTICAL 70/30 PIN-LEVEL SPLIT (SEED = 2024 FOR FAIR COMPARISON) ---
+var withRandom = gcps.randomColumn('random', 2024);
 var trainPoints = withRandom.filter(ee.Filter.lt('random', 0.7));
 var valPoints = withRandom.filter(ee.Filter.gte('random', 0.7));
 

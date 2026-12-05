@@ -618,7 +618,7 @@ gcps = ee.FeatureCollection(gcps);
 print('Total independent GCPs:', gcps.size());
 
 // --- 2. SPLIT 70% TRAIN / 30% VALIDATION AT THE PIN LEVEL ---
-var withRandom = gcps.randomColumn('random', 42);
+var withRandom = gcps.randomColumn('random', 2024);
 var trainPoints = withRandom.filter(ee.Filter.lt('random', 0.7));
 var valPoints = withRandom.filter(ee.Filter.gte('random', 0.7));
 
